@@ -1,7 +1,6 @@
 name: Update fork from upstream
 
-# Keeps this fork's main (upstream main + the heatmap commits + the fork-only
-# commits) and the clean heatmap-age-column PR branch rebased on
+# Keeps this fork's main (upstream main + the fork-only commits) rebased on
 # gelenmedya/rustyfiles main. When upstream publishes a new release, builds and
 # publishes the same version in this fork so installed fork builds update here.
 on:
@@ -27,7 +26,7 @@ jobs:
         with:
           fetch-depth: 0
           ref: main
-      - name: Rebase fork branches onto upstream main
+      - name: Rebase fork main onto upstream main
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -41,13 +40,9 @@ jobs:
           if [ "$base" = "$(git rev-parse upstream/main)" ]; then
             echo "Already up to date with upstream main."
           else
-            # main has the two heatmap commits plus the fork-only commits.
+            # main has only the fork-only commits on top of upstream main.
             git rebase --onto upstream/main "$base" main
-            # The PR branch keeps only the two heatmap commits.
-            git checkout -B heatmap-age-column origin/heatmap-age-column
-            git rebase --onto upstream/main "$base" heatmap-age-column
             git push --force-with-lease origin main
-            git push --force-with-lease origin heatmap-age-column
           fi
       - name: Check for a new upstream release
         id: detect
