@@ -1,0 +1,44 @@
+name: Update fork from upstream
+
+# Keeps this fork's main (upstream main + the heatmap commits) and the clean
+# heatmap-age-column PR branch rebased on gelenmedya/rustyfiles main.
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-fork
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: main
+      - name: Rebase fork branches onto upstream main
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/gelenmedya/rustyfiles.git
+          git fetch upstream main
+          git fetch origin +refs/heads/*:refs/remotes/origin/*
+          base=$(git merge-base main upstream/main)
+          if [ "$base" = "$(git rev-parse upstream/main)" ]; then
+            echo "Already up to date with upstream main."
+            exit 0
+          fi
+          # main has the two heatmap commits plus this workflow file.
+          git rebase --onto upstream/main "$base" main
+          # The PR branch keeps only the two heatmap commits.
+          git checkout -B heatmap-age-column origin/heatmap-age-column
+          git rebase --onto upstream/main "$base" heatmap-age-column
+          git push --force-with-lease origin main
+          git push --force-with-lease origin heatmap-age-column
