@@ -1,14 +1,17 @@
 name: Update fork from upstream
 
-# Keeps this fork's main (upstream main + the heatmap commits) and the clean
-# heatmap-age-column PR branch rebased on gelenmedya/rustyfiles main.
+# Keeps this fork's main (upstream main + the heatmap commits + the fork-only
+# commits) and the clean heatmap-age-column PR branch rebased on
+# gelenmedya/rustyfiles main. When upstream publishes a new release, builds and
+# publishes the same version in this fork so installed fork builds update here.
 on:
   schedule:
-    - cron: "0 */6 * * *"
+    - cron: "0 * * * *"
   workflow_dispatch:
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
   group: sync-fork
@@ -17,12 +20,16 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.detect.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           ref: main
       - name: Rebase fork branches onto upstream main
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -33,12 +40,99 @@ jobs:
           base=$(git merge-base main upstream/main)
           if [ "$base" = "$(git rev-parse upstream/main)" ]; then
             echo "Already up to date with upstream main."
+          else
+            # main has the two heatmap commits plus the fork-only commits.
+            git rebase --onto upstream/main "$base" main
+            # The PR branch keeps only the two heatmap commits.
+            git checkout -B heatmap-age-column origin/heatmap-age-column
+            git rebase --onto upstream/main "$base" heatmap-age-column
+            git push --force-with-lease origin main
+            git push --force-with-lease origin heatmap-age-column
+          fi
+      - name: Check for a new upstream release
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api repos/gelenmedya/rustyfiles/releases --jq '.[0].tag_name')
+          if [ -z "$tag" ] || [ "$tag" = "null" ]; then
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            echo "Upstream has no release yet."
             exit 0
           fi
-          # main has the two heatmap commits plus this workflow file.
-          git rebase --onto upstream/main "$base" main
-          # The PR branch keeps only the two heatmap commits.
-          git checkout -B heatmap-age-column origin/heatmap-age-column
-          git rebase --onto upstream/main "$base" heatmap-age-column
-          git push --force-with-lease origin main
-          git push --force-with-lease origin heatmap-age-column
+          if gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            echo "Upstream latest release $tag is already published in this fork."
+          else
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+            echo "New upstream release $tag will be built and published in this fork."
+          fi
+
+  release:
+    needs: sync
+    if: needs.sync.outputs.release_tag != ''
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: main
+      - name: Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: stable
+      - name: Build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: fork-release-x64
+      - name: Build
+        run: cargo build --release --locked -p rf-app -p rf-dialog -p rf-shellguard -p rf-elevate -p rf-launcher
+      - name: Collect files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory publish | Out-Null
+          $a = 'target/release'
+          Copy-Item "$a/rustyfiles.exe", "$a/directlook.exe", "$a/rustyfiles-shellguard.exe", "$a/rustyfiles-elevated.exe", "$a/rustyfiles-launcher.exe", "$a/rustyfiles_dialog.dll", LICENSE publish
+          New-Item -ItemType Directory launcher -Force | Out-Null
+          Move-Item publish/rustyfiles-launcher.exe launcher/
+      - name: Version
+        id: v
+        shell: pwsh
+        run: |
+          $tag = '${{ needs.sync.outputs.release_tag }}'
+          $v = $tag.TrimStart('v')
+          $m = Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1
+          $cargo = $m.Matches[0].Groups[1].Value
+          if ($cargo -ne $v) { throw "Tag $tag does not match Cargo.toml version $cargo" }
+          "version=$v" | Out-File -Append $env:GITHUB_OUTPUT
+          "pre=$(if ($v.Contains('-')) { 'true' } else { 'false' })" | Out-File -Append $env:GITHUB_OUTPUT
+      - name: Install vpk
+        run: dotnet tool install -g vpk --version 1.2.161
+      - name: Previous release (for delta updates)
+        continue-on-error: true
+        run: vpk download github --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} ${{ steps.v.outputs.pre == 'true' && '--pre' || '' }}
+      - name: Pack
+        run: vpk pack -u rustyfiles -v ${{ steps.v.outputs.version }} -o Releases -p publish -e rustyfiles.exe --packTitle rustyfiles --packAuthors "Juancinho" -i crates/rf-app/assets/rustyfiles.ico -s crates/rf-app/assets/splash.gif --splashProgressColor "#ff6a1a" --signParallel 1 --signTemplate "powershell -NoProfile -ExecutionPolicy Bypass -File ${{ github.workspace }}/scripts/vpk-sign.ps1 ${{ github.workspace }}/launcher/rustyfiles-launcher.exe {{file}}"
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = '${{ needs.sync.outputs.release_tag }}'
+          $version = '${{ steps.v.outputs.version }}'
+          git tag -f $tag HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git push --force origin "refs/tags/$tag"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ('${{ steps.v.outputs.pre }}' -eq 'true') {
+            vpk upload github --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} --pre --releaseName "rustyfiles $version (fork)" --tag $tag
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit $tag --repo ${{ github.repository }} --draft=false --prerelease
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            vpk upload github --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} --publish --releaseName "rustyfiles $version (fork)" --tag $tag
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
