@@ -7,6 +7,11 @@ on:
   schedule:
     - cron: "0 * * * *"
   workflow_dispatch:
+    inputs:
+      force_version:
+        description: "Build and publish this fork's main now under this version (e.g. 1.3.0-beta.1.1). Leave empty to follow upstream releases."
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -21,6 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       release_tag: ${{ steps.detect.outputs.tag }}
+      forced: ${{ steps.detect.outputs.forced }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -48,8 +54,21 @@ jobs:
         id: detect
         env:
           GH_TOKEN: ${{ github.token }}
+          FORCE_VERSION: ${{ inputs.force_version }}
         run: |
           set -euo pipefail
+          # A forced build: the fork's own version, built from the fork's main as it is now.
+          if [ -n "$FORCE_VERSION" ]; then
+            tag="v${FORCE_VERSION#v}"
+            if gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+              echo "Release $tag already exists in this fork."
+              exit 1
+            fi
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+            echo "forced=true" >> "$GITHUB_OUTPUT"
+            echo "Forced build of $tag."
+            exit 0
+          fi
           tag=$(gh api repos/gelenmedya/rustyfiles/releases --jq '.[0].tag_name')
           if [ -z "$tag" ] || [ "$tag" = "null" ]; then
             echo "tag=" >> "$GITHUB_OUTPUT"
@@ -101,7 +120,7 @@ jobs:
           $v = $tag.TrimStart('v')
           $m = Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1
           $cargo = $m.Matches[0].Groups[1].Value
-          if ($cargo -ne $v) { throw "Tag $tag does not match Cargo.toml version $cargo" }
+          if ('${{ needs.sync.outputs.forced }}' -ne 'true' -and $cargo -ne $v) { throw "Tag $tag does not match Cargo.toml version $cargo" }
           "version=$v" | Out-File -Append $env:GITHUB_OUTPUT
           "pre=$(if ($v.Contains('-')) { 'true' } else { 'false' })" | Out-File -Append $env:GITHUB_OUTPUT
       - name: Install vpk
